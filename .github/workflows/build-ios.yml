@@ -26,6 +26,7 @@ jobs:
           path: |
             build/IrisCompanion.dylib
             build/IrisCompanion.json
+            build/diagnostics/*.json
             build/README.md
             build/SHA256SUMS
             build/toolchain.txt

@@ -24,4 +24,6 @@ nm -gU build/IrisCompanion.dylib > build/exports.txt
 grep -q '_IrisCompanionStop' build/exports.txt
 shasum -a 256 build/IrisCompanion.dylib > build/SHA256SUMS
 cp config/runtime.example.json build/IrisCompanion.json
+mkdir -p build/diagnostics
+cp config/diagnostics/*.json build/diagnostics/
 cp README.md build/README.md

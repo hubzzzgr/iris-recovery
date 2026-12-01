@@ -38,6 +38,17 @@ adds the loaded image base and checks access before each state update.
    a subclass override. Missing/ambiguous methods and occupied slots are skipped.
 5. Write diagnostics without tokens, passwords, Keychain data, or HTTP traffic.
 
+The diagnostic revision observes the `UIAlertController` factory after target
+validation. Only the exact title `Iris Fatal Error` triggers a capture. The
+original factory receives all original arguments and its return value is
+preserved; the error and its restart action are not suppressed. Up to eight
+events record a numeric code, the two measured state values, and module-relative
+stack offsets. No dialog message, account text, or symbol strings are stored.
+The report also includes host/OS versions, named hook outcomes, and the last 32
+changed state samples taken before the once-per-second override. State words
+are sampled independently; changes between ticks can be missed. A main-queue
+dispatch in Iris can hide the originating caller from the presentation stack.
+
 The recovered pairs include ad configuration, Iris navigation integration,
 status-bar appearance, alternate icons, and landing-page customizations. They
 do **not** establish complete media/chat/location feature support. No unknown
@@ -89,6 +100,7 @@ Optional `Documents/IrisCompanion.json` in the host app's sandbox:
   "enabled": true,
   "forceLocalState": true,
   "installRecoveredHooks": true,
+  "observeFatalAlerts": true,
   "preferences": { "iris_disable_ads_enabled": true }
 }
 ```
@@ -97,6 +109,44 @@ Without that file the experiment enables local state override and recovered
 hooks, while preserving existing feature preferences. Only the documented ad
 preference is accepted from `preferences`; the example enables it explicitly.
 That preference persists in the host's defaults and can be set back to false.
+
+### Diagnosing the Snapchat-login fatal alert
+
+Use `config/diagnostics/state-only.json` as `Documents/IrisCompanion.json` and
+fully quit/relaunch the app before retrying. This keeps the current local-state
+override and skips companion-installed Iris feature hooks. It works as an
+isolation control with the earlier companion too; alert capture requires this
+source revision to be rebuilt. It does not disable hooks installed by Iris itself.
+
+If the failure disappears in that run, repeat with `state-and-hooks.json` to
+check whether companion hook installation reproduces it. If it persists with
+state-only, those recovered hooks are not required for the failure under that
+test; incomplete Iris initialization, state transitions, original Iris hooks,
+and host compatibility still require evidence. `observe-only.json` disables
+both companion mutations while retaining the observer, though Iris's own login
+gate may prevent reaching the same Snapchat screen. None of these controls is
+a verified fix or an emulated successful Iris session. The preference defaults
+are deliberately omitted so each run preserves existing feature settings.
+
+After each run, save `Library/Caches/IrisCompanion-report.json` and
+`Library/Caches/IrisCompanion.log` with a run label before relaunching. Reports
+are replaced each process launch; the log appends. Include the exact Snapchat
+version/build, iOS version, and whether the same login screen was reached.
+Do not delete the app's database or create a guessed `key_value` schema based
+only on the screenshot. SQLite's error number and Iris's dialog number have
+not been shown to share an error domain.
+
+Build and verify the diagnostic source on an Apple Silicon Mac:
+
+```sh
+cd companion
+bash scripts/build-ios.sh
+bash scripts/smoke-macos.sh
+```
+
+The extended smoke harness checks alert forwarding, numeric-only capture,
+event limits, structured report output, and observer restoration in addition
+to the existing state/hook checks. It does not test UIKit or Snapchat.
 
 To disable immediately, create `Documents/IrisCompanion.disable`; the next tick
 stops the timer and restores companion-owned IMPs and state values that still

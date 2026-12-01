@@ -25,11 +25,19 @@ void *targetPin = nullptr; // Retained for process lifetime: installed IMPs belo
 dispatch_source_t timer;
 bool started = false, stopped = false, rejected = false, stateSaved = false;
 bool forceState = true, installHooks = true;
+bool observeFatalAlerts = true;
 uint32_t savedStatus = 0;
 uint64_t savedExpiration = 0;
 NSString *rootDirectory, *reportPath, *logPath, *disablePath;
 NSMutableArray<NSString *> *outcomes;
 NSString *lastSummary;
+NSMutableArray<NSDictionary *> *stateHistory, *fatalAlerts;
+NSDictionary *lastObservedState;
+using AlertFactory = id (*)(id, SEL, NSString *, NSString *, NSInteger);
+std::atomic<AlertFactory> originalAlertFactory{nullptr};
+std::atomic<unsigned> fatalCaptureCount{0};
+Class alertMetaclass = Nil;
+NSString *alertObserverOutcome = @"not installed";
 struct Installed { Class cls; SEL selector; IMP original, replacement; uintptr_t slot; };
 std::vector<Installed> installed;
 
@@ -114,12 +122,25 @@ void Log(NSString *message) {
 }
 
 void Report(NSString *phase) {
+    NSMutableArray *rows = [NSMutableArray arrayWithCapacity:kHookCount];
+    for (size_t i = 0; i < kHookCount; ++i)
+        [rows addObject:@{@"site": @(kHooks[i].site), @"class": @(kHooks[i].className),
+            @"selector": @(kHooks[i].selector), @"outcome": outcomes[i]}];
+    NSBundle *bundle = [NSBundle mainBundle];
     NSMutableDictionary *report = [@{
+        @"report_schema": @2,
         @"phase": phase, @"experimental": @YES, @"device_behavior_verified": @NO,
         @"source_sha256": @(kSHA256), @"resolved_hook_rows": @(kHookCount),
         @"unresolved_hook_rows": @(kUnresolvedHooks), @"unresolved_name_values": @(kUnresolvedNames),
         @"hooks_installed_by_companion": @(installed.size()),
         @"local_state_override_enabled": @(forceState),
+        @"recovered_hooks_enabled": @(installHooks),
+        @"fatal_alert_observer": alertObserverOutcome,
+        @"state_samples": stateHistory ?: @[], @"fatal_alerts": fatalAlerts ?: @[],
+        @"hook_rows": rows,
+        @"host_version": [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown",
+        @"host_build": [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"unknown",
+        @"os_version": [NSProcessInfo processInfo].operatingSystemVersionString,
         @"hook_outcomes": outcomes ?: @[], @"timestamp": @([[NSDate date] timeIntervalSince1970])
     } mutableCopy];
     if (target) report[@"image_base"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)base];
@@ -128,6 +149,80 @@ void Report(NSString *phase) {
     NSString *summary = [NSString stringWithFormat:@"%@: %lu hooks installed, %zu unresolved rows",
         phase, (unsigned long)installed.size(), kUnresolvedHooks];
     if (![lastSummary isEqualToString:summary]) { lastSummary = summary; Log(summary); }
+}
+
+NSDictionary *StateSnapshot() {
+    if (!Address(kStatus, 4, VM_PROT_READ) || !Address(kExpiration, 8, VM_PROT_READ))
+        return @{@"readable": @NO};
+    // These are two independent atomic samples, not an atomic state pair.
+    return @{@"readable": @YES,
+        @"status": @(__atomic_load_n(reinterpret_cast<uint32_t *>(base + kStatus), __ATOMIC_ACQUIRE)),
+        @"raw_expiration": [NSString stringWithFormat:@"0x%016llx", (unsigned long long)
+            __atomic_load_n(reinterpret_cast<uint64_t *>(base + kExpiration), __ATOMIC_ACQUIRE)]};
+}
+
+bool SampleState() {
+    NSDictionary *sample = StateSnapshot();
+    if ([sample isEqual:lastObservedState]) return false;
+    lastObservedState = sample;
+    [stateHistory addObject:@{@"before_override": sample,
+        @"timestamp": @([[NSDate date] timeIntervalSince1970])}];
+    if (stateHistory.count > 32) [stateHistory removeObjectAtIndex:0];
+    Log([NSString stringWithFormat:@"State sampled before override: %@", sample]);
+    return true;
+}
+
+id ObservedAlertFactory(id self, SEL selector, NSString *title, NSString *message, NSInteger style) {
+    AlertFactory original = originalAlertFactory.load(std::memory_order_acquire);
+    if ([title isEqualToString:@"Iris Fatal Error"] &&
+        fatalCaptureCount.fetch_add(1, std::memory_order_relaxed) < 8) {
+        // Store only a numeric error code, never arbitrary dialog text.
+        NSNumber *code = nil;
+        NSRange marker = [message rangeOfString:@"Code: " options:NSBackwardsSearch];
+        if (message && marker.location != NSNotFound) {
+            NSString *suffix = [message substringFromIndex:NSMaxRange(marker)];
+            NSScanner *scanner = [NSScanner scannerWithString:suffix];
+            long long value = 0;
+            if ([scanner scanLongLong:&value] && scanner.isAtEnd) code = @(value);
+        }
+        NSMutableArray *frames = [NSMutableArray array];
+        for (NSNumber *address in [NSThread callStackReturnAddresses]) {
+            if (frames.count == 64) break;
+            Dl_info info{};
+            uintptr_t pc = address.unsignedLongLongValue;
+            if (dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fbase && info.dli_fname)
+                [frames addObject:@{@"module": [@(info.dli_fname) lastPathComponent],
+                    @"image_offset": [NSString stringWithFormat:@"0x%llx",
+                        (unsigned long long)(pc - reinterpret_cast<uintptr_t>(info.dli_fbase))]}];
+        }
+        NSDictionary *event = @{@"code": code ?: [NSNull null], @"state": StateSnapshot(),
+            @"timestamp": @([[NSDate date] timeIntervalSince1970]),
+            @"main_thread": @([NSThread isMainThread]), @"frames": frames};
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [fatalAlerts addObject:event];
+            Log([NSString stringWithFormat:@"Observed Iris fatal alert: code=%@, state=%@; dialog unchanged.",
+                event[@"code"], event[@"state"]]);
+            Report(stopped ? @"stopped; fatal alert observed" : @"Iris fatal alert observed; cause unresolved");
+        });
+    }
+    return original ? original(self, selector, title, message, style) : nil;
+}
+
+void InstallAlertObserver() {
+    if (!observeFatalAlerts) { alertObserverOutcome = @"disabled"; return; }
+    Class cls = objc_lookUpClass("UIAlertController");
+    SEL selector = sel_registerName("alertControllerWithTitle:message:preferredStyle:");
+    Method method = cls ? class_getClassMethod(cls, selector) : nullptr;
+    if (!method || method_getNumberOfArguments(method) != 5) {
+        alertObserverOutcome = @"factory unavailable"; return;
+    }
+    alertMetaclass = object_getClass(cls);
+    IMP current = method_getImplementation(method);
+    originalAlertFactory.store(reinterpret_cast<AlertFactory>(current), std::memory_order_release);
+    IMP previous = class_replaceMethod(alertMetaclass, selector,
+        reinterpret_cast<IMP>(ObservedAlertFactory), method_getTypeEncoding(method));
+    if (previous) originalAlertFactory.store(reinterpret_cast<AlertFactory>(previous), std::memory_order_release);
+    alertObserverOutcome = @"installed; forwards unchanged";
 }
 
 bool VerifyTarget() {
@@ -210,6 +305,16 @@ void Stop() {
     if (stopped) return;
     stopped = true;
     if (timer) { dispatch_source_cancel(timer); timer = nil; }
+    if (alertMetaclass) {
+        SEL selector = sel_registerName("alertControllerWithTitle:message:preferredStyle:");
+        Method method = class_getInstanceMethod(alertMetaclass, selector);
+        if (method && method_getImplementation(method) == reinterpret_cast<IMP>(ObservedAlertFactory)) {
+            class_replaceMethod(alertMetaclass, selector,
+                reinterpret_cast<IMP>(originalAlertFactory.load(std::memory_order_acquire)),
+                method_getTypeEncoding(method));
+            alertObserverOutcome = @"restored";
+        } else alertObserverOutcome = @"foreign replacement preserved";
+    }
     for (auto it = installed.rbegin(); it != installed.rend(); ++it) {
         Method method = class_getInstanceMethod(it->cls, it->selector);
         if (method && method_getImplementation(method) == it->replacement)
@@ -247,7 +352,9 @@ void Tick() {
             return;
         }
         Log(@"Matched target UUID and measured code fingerprints.");
+        InstallAlertObserver();
     }
+    bool stateChanged = SampleState();
     ApplyState();
     bool changed = false;
     if (installHooks) for (size_t index = 0; index < kHookCount; ++index) {
@@ -260,7 +367,7 @@ void Tick() {
             changed = true;
         }
     }
-    if (changed || !lastSummary || [lastSummary hasPrefix:@"waiting"])
+    if (changed || stateChanged || !lastSummary || [lastSummary hasPrefix:@"waiting"])
         Report(@"experimental override active; target behavior unverified");
 }
 
@@ -279,6 +386,8 @@ void Start() {
     logPath = [cache stringByAppendingPathComponent:@"IrisCompanion.log"];
     disablePath = [rootDirectory stringByAppendingPathComponent:@"IrisCompanion.disable"];
     outcomes = [NSMutableArray arrayWithCapacity:kHookCount];
+    stateHistory = [NSMutableArray array];
+    fatalAlerts = [NSMutableArray array];
     for (size_t i = 0; i < kHookCount; ++i) [outcomes addObject:@"pending"];
     NSString *configPath = [rootDirectory stringByAppendingPathComponent:@"IrisCompanion.json"];
     NSData *data = [NSData dataWithContentsOfFile:configPath];
@@ -287,13 +396,14 @@ void Start() {
         id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
         if (![object isKindOfClass:[NSDictionary class]]) { Log(@"Invalid runtime configuration; disabled."); Stop(); return; }
         config = object;
-        for (NSString *key in @[@"enabled", @"forceLocalState", @"installRecoveredHooks"])
+        for (NSString *key in @[@"enabled", @"forceLocalState", @"installRecoveredHooks", @"observeFatalAlerts"])
             if (config[key] && ![config[key] isKindOfClass:[NSNumber class]]) {
                 Log(@"Invalid runtime boolean; disabled."); Stop(); return;
             }
     }
     forceState = config[@"forceLocalState"] ? [config[@"forceLocalState"] boolValue] : true;
     installHooks = config[@"installRecoveredHooks"] ? [config[@"installRecoveredHooks"] boolValue] : true;
+    observeFatalAlerts = config[@"observeFatalAlerts"] ? [config[@"observeFatalAlerts"] boolValue] : true;
     if ((config[@"enabled"] && ![config[@"enabled"] boolValue]) ||
         [[NSFileManager defaultManager] fileExistsAtPath:disablePath]) { Stop(); return; }
     // Only the preference with recovered corresponding hooks is accepted here.

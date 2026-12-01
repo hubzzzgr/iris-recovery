@@ -2,6 +2,7 @@
   "enabled": true,
   "forceLocalState": true,
   "installRecoveredHooks": true,
+  "observeFatalAlerts": true,
   "preferences": {
     "iris_disable_ads_enabled": true
   }

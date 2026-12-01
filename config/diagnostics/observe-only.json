@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "forceLocalState": false,
+  "installRecoveredHooks": false,
+  "observeFatalAlerts": true
+}
