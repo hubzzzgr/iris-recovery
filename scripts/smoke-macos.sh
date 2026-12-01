@@ -7,7 +7,7 @@ if [[ "$(uname -m)" != arm64 ]]; then
 fi
 mkdir -p build/smoke
 clang="$(xcrun --sdk macosx --find clang++)"
-flags=(-std=c++20 -fobjc-arc -fblocks -Wall -Wextra -Werror -Wno-unused-parameter -framework Foundation)
+flags=(-std=c++20 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -fobjc-arc -fblocks -Wall -Wextra -Werror -Wno-unused-parameter -framework Foundation)
 "$clang" "${flags[@]}" -dynamiclib tests/fixture.mm -o build/smoke/fixture.dylib
 python3 tests/make-fixture-config.py build/smoke/fixture.dylib build/smoke/config
 "$clang" "${flags[@]}" -dynamiclib -DIRIS_COMPANION_TESTING -I build/smoke/config Sources/IrisCompanion.mm -o build/smoke/companion.dylib
