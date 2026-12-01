@@ -18,7 +18,7 @@ xcrun --sdk iphoneos clang++ -std=c++20 -arch arm64 -miphoneos-version-min=15.0 
 codesign --force --sign - build/IrisCompanion.dylib
 codesign --verify --strict --verbose=2 build/IrisCompanion.dylib
 file build/IrisCompanion.dylib | tee build/file.txt
-lipo -verify_arch arm64 build/IrisCompanion.dylib
+lipo build/IrisCompanion.dylib -verify_arch arm64
 otool -L build/IrisCompanion.dylib > build/dependencies.txt
 nm -gU build/IrisCompanion.dylib > build/exports.txt
 grep -q '_IrisCompanionStop' build/exports.txt
