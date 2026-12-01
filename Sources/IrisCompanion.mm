@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <TargetConfig.h>
+#include "NetworkPolicy.h"
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
@@ -12,6 +13,7 @@
 #include <vector>
 #include <cstring>
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -32,6 +34,9 @@ bool started = false, stopped = false, rejected = false, stateSaved = false;
 bool forceState = true, installHooks = !kStateOnlyBuild;
 bool observeFatalAlerts = true;
 bool runtimeConfigPresent = false, runtimeConfigLoaded = false;
+std::atomic<bool> blockAuthRequests{true};
+std::atomic<uint64_t> blockedAuthTasks{0};
+std::atomic<bool> networkScanNeeded{true};
 uint32_t savedStatus = 0;
 uint64_t savedExpiration = 0;
 NSString *rootDirectory, *reportPath, *logPath, *disablePath;
@@ -39,6 +44,7 @@ NSString *runtimeConfigPath, *sessionID;
 NSMutableArray<NSString *> *outcomes;
 NSString *lastSummary;
 NSMutableArray<NSDictionary *> *stateHistory, *fatalAlerts;
+NSMutableArray<NSDictionary *> *blockedRequests;
 NSDictionary *lastObservedState;
 using AlertFactory = id (*)(id, SEL, NSString *, NSString *, NSInteger);
 std::atomic<AlertFactory> originalAlertFactory{nullptr};
@@ -47,6 +53,10 @@ Class alertMetaclass = Nil;
 NSString *alertObserverOutcome = @"not installed";
 struct Installed { Class cls; SEL selector; IMP original, replacement; uintptr_t slot; };
 std::vector<Installed> installed;
+struct FactoryHook { Class cls; SEL selector; IMP original, replacement; };
+std::vector<FactoryHook> factoryHooks;
+NSString *networkBlockerOutcome = @"not installed";
+char cancelledTaskMarker;
 
 bool UUIDMatches(const mach_header *header) {
     if (!header || header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64)
@@ -71,6 +81,7 @@ bool UUIDMatches(const mach_header *header) {
 void ImageAdded(const mach_header *header, intptr_t) {
     // Loader callback: no Foundation, Objective-C messages, dlopen or hook work.
     if (UUIDMatches(header)) candidate.store(header, std::memory_order_release);
+    networkScanNeeded.store(true, std::memory_order_release);
 }
 
 bool Accessible(uintptr_t address, size_t length, vm_prot_t required) {
@@ -135,7 +146,7 @@ void Report(NSString *phase) {
             @"selector": @(kHooks[i].selector), @"outcome": outcomes[i]}];
     NSBundle *bundle = [NSBundle mainBundle];
     NSMutableDictionary *report = [@{
-        @"report_schema": @3,
+        @"report_schema": @4,
         @"build_profile": kStateOnlyBuild ? @"state-only" : @"configurable",
         @"session_id": sessionID ?: @"not started",
         @"runtime_config_path": runtimeConfigPath ?: @"not started",
@@ -148,6 +159,12 @@ void Report(NSString *phase) {
         @"local_state_override_enabled": @(forceState),
         @"recovered_hooks_enabled": @(installHooks),
         @"fatal_alert_observer": alertObserverOutcome,
+        @"iris_auth_block_enabled": @(blockAuthRequests.load(std::memory_order_acquire)),
+        @"iris_auth_blocker": networkBlockerOutcome,
+        @"iris_auth_blocked_host": @(iris_network_policy::kAuthHost),
+        @"iris_auth_factory_hooks": @(factoryHooks.size()),
+        @"iris_auth_tasks_cancelled": @(blockedAuthTasks.load(std::memory_order_relaxed)),
+        @"iris_auth_block_events": blockedRequests ?: @[],
         @"state_samples": stateHistory ?: @[], @"fatal_alerts": fatalAlerts ?: @[],
         @"hook_rows": rows,
         @"host_version": [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown",
@@ -161,6 +178,128 @@ void Report(NSString *phase) {
     NSString *summary = [NSString stringWithFormat:@"%@: %lu hooks installed, %zu unresolved rows",
         phase, (unsigned long)installed.size(), kUnresolvedHooks];
     if (![lastSummary isEqualToString:summary]) { lastSummary = summary; Log(summary); }
+}
+
+NSArray<NSDictionary *> *ImageStackFrames() {
+    NSMutableArray *frames = [NSMutableArray array];
+    for (NSNumber *address in [NSThread callStackReturnAddresses]) {
+        if (frames.count == 64) break;
+        Dl_info info{};
+        uintptr_t pc = address.unsignedLongLongValue;
+        if (dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fbase && info.dli_fname)
+            [frames addObject:@{@"module": [@(info.dli_fname) lastPathComponent],
+                @"image_offset": [NSString stringWithFormat:@"0x%llx",
+                    (unsigned long long)(pc - reinterpret_cast<uintptr_t>(info.dli_fbase))]}];
+    }
+    return frames;
+}
+
+bool IsBlockedAuthURL(NSURL *url) {
+    NSString *host = url.host.lowercaseString;
+    while ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
+    return [host isEqualToString:@(iris_network_policy::kAuthHost)];
+}
+
+void CancelAuthTask(NSURLSessionDataTask *task, NSURL *requestedURL) {
+    if (!task || !blockAuthRequests.load(std::memory_order_acquire) || !IsBlockedAuthURL(requestedURL)) return;
+    @synchronized (task) {
+        if (objc_getAssociatedObject(task, &cancelledTaskMarker)) return;
+        objc_setAssociatedObject(task, &cancelledTaskMarker, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    // Foundation creates these tasks suspended. Cancel before the caller can resume.
+    bool wasSuspended = task.state == NSURLSessionTaskStateSuspended;
+    uint64_t ordinal = blockedAuthTasks.fetch_add(1, std::memory_order_relaxed) + 1;
+    NSDictionary *event = @{@"ordinal": @(ordinal), @"timestamp": @([[NSDate date] timeIntervalSince1970]),
+        @"suspended_before_cancel": @(wasSuspended), @"task_id": @(task.taskIdentifier),
+        @"request_frames": ImageStackFrames()};
+    auto record = ^{
+        [blockedRequests addObject:event];
+        if (blockedRequests.count > 32) [blockedRequests removeObjectAtIndex:0];
+        Log([NSString stringWithFormat:@"Iris auth task cancelled before returning to caller; suspended=%@, ordinal=%@.",
+            event[@"suspended_before_cancel"], event[@"ordinal"]]);
+        Report(@"Iris auth request blocked; login behavior unverified");
+    };
+    if ([NSThread isMainThread]) record();
+    else dispatch_async(dispatch_get_main_queue(), record);
+    [task cancel];
+}
+
+void InstallNetworkBlocker() {
+    if (!blockAuthRequests.load(std::memory_order_acquire)) {
+        networkBlockerOutcome = @"disabled"; return;
+    }
+    // Materialize the shared session's concrete class without issuing a request.
+    (void)[NSURLSession sharedSession];
+    unsigned classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    for (unsigned i = 0; i < classCount; ++i) {
+        Class cls = classes[i], parent = cls;
+        while (parent && parent != [NSURLSession class]) parent = class_getSuperclass(parent);
+        if (!parent) continue;
+        unsigned methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        for (unsigned j = 0; j < methodCount; ++j) {
+            Method method = methods[j];
+            SEL selector = method_getName(method);
+            bool selected = false;
+            for (const char *name : iris_network_policy::kFactories)
+                if (selector == sel_registerName(name)) { selected = true; break; }
+            if (!selected) continue;
+            bool seen = false;
+            for (const auto &hook : factoryHooks)
+                if (hook.cls == cls && hook.selector == selector) { seen = true; break; }
+            if (seen) continue;
+            unsigned argumentCount = method_getNumberOfArguments(method);
+            if (argumentCount != 3 && argumentCount != 4) continue;
+            char *returnType = method_copyReturnType(method);
+            bool valid = returnType && returnType[0] == '@';
+            free(returnType);
+            for (unsigned k = 2; valid && k < argumentCount; ++k) {
+                char *type = method_copyArgumentType(method, k);
+                valid = type && type[0] == '@';
+                if (k == 3) valid = valid && type[1] == '?';
+                free(type);
+            }
+            if (!valid) continue;
+            IMP original = method_getImplementation(method);
+            if (!original) continue;
+            bool requestArgument = std::strstr(sel_getName(selector), "WithRequest:") != nullptr;
+            IMP replacement = nullptr;
+            if (argumentCount == 4) {
+                using Completion = void (^)(NSData *, NSURLResponse *, NSError *);
+                using Factory = NSURLSessionDataTask *(*)(id, SEL, id, Completion);
+                Factory call = reinterpret_cast<Factory>(original);
+                replacement = imp_implementationWithBlock(^NSURLSessionDataTask *(id self, id argument, Completion completion) {
+                    NSURL *url = requestArgument ? [(NSURLRequest *)argument URL] : (NSURL *)argument;
+                    NSURLSessionDataTask *task = call(self, selector, argument, completion);
+                    CancelAuthTask(task, url);
+                    return task;
+                });
+            } else {
+                using Factory = NSURLSessionDataTask *(*)(id, SEL, id);
+                Factory call = reinterpret_cast<Factory>(original);
+                replacement = imp_implementationWithBlock(^NSURLSessionDataTask *(id self, id argument) {
+                    NSURL *url = requestArgument ? [(NSURLRequest *)argument URL] : (NSURL *)argument;
+                    NSURLSessionDataTask *task = call(self, selector, argument);
+                    CancelAuthTask(task, url);
+                    return task;
+                });
+            }
+            if (!replacement) continue;
+            // Only direct method owners are wrapped. Captured originals preserve super-call chains.
+            IMP previous = method_setImplementation(method, replacement);
+            if (previous != original) {
+                if (method_getImplementation(method) == replacement) method_setImplementation(method, previous);
+                // This wrapper was briefly visible; retain it for potential in-flight calls.
+                continue;
+            }
+            factoryHooks.push_back({cls, selector, original, replacement});
+        }
+        free(methods);
+    }
+    free(classes);
+    networkBlockerOutcome = factoryHooks.empty() ? @"factory unavailable; requests not blocked" :
+        @"installed; cancels exact-host NSURLSession data tasks";
 }
 
 void RecordFatalEvent(NSDictionary *event) {
@@ -204,19 +343,9 @@ id ObservedAlertFactory(id self, SEL selector, NSString *title, NSString *messag
             long long value = 0;
             if ([scanner scanLongLong:&value] && scanner.isAtEnd) code = @(value);
         }
-        NSMutableArray *frames = [NSMutableArray array];
-        for (NSNumber *address in [NSThread callStackReturnAddresses]) {
-            if (frames.count == 64) break;
-            Dl_info info{};
-            uintptr_t pc = address.unsignedLongLongValue;
-            if (dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fbase && info.dli_fname)
-                [frames addObject:@{@"module": [@(info.dli_fname) lastPathComponent],
-                    @"image_offset": [NSString stringWithFormat:@"0x%llx",
-                        (unsigned long long)(pc - reinterpret_cast<uintptr_t>(info.dli_fbase))]}];
-        }
         NSDictionary *event = @{@"code": code ?: [NSNull null], @"state": StateSnapshot(),
             @"timestamp": @([[NSDate date] timeIntervalSince1970]),
-            @"main_thread": @([NSThread isMainThread]), @"frames": frames};
+            @"main_thread": @([NSThread isMainThread]), @"frames": ImageStackFrames()};
         // Persist a main-thread event before returning the dialog to its caller.
         if ([NSThread isMainThread]) RecordFatalEvent(event);
         else dispatch_async(dispatch_get_main_queue(), ^{ RecordFatalEvent(event); });
@@ -320,7 +449,15 @@ NSString *Install(const Hook &hook) {
 void Stop() {
     if (stopped) return;
     stopped = true;
+    blockAuthRequests.store(false, std::memory_order_release);
     if (timer) { dispatch_source_cancel(timer); timer = nil; }
+    for (auto it = factoryHooks.rbegin(); it != factoryHooks.rend(); ++it) {
+        Method method = class_getInstanceMethod(it->cls, it->selector);
+        if (method && method_getImplementation(method) == it->replacement)
+            method_setImplementation(method, it->original);
+        // Keep wrapper blocks alive for calls already in flight.
+    }
+    if (!factoryHooks.empty()) networkBlockerOutcome = @"stopped; owned factories restored";
     if (alertMetaclass) {
         SEL selector = sel_registerName("alertControllerWithTitle:message:preferredStyle:");
         Method method = class_getInstanceMethod(alertMetaclass, selector);
@@ -370,6 +507,7 @@ void Tick() {
         Log(@"Matched target UUID and measured code fingerprints.");
         InstallAlertObserver();
     }
+    if (networkScanNeeded.exchange(false, std::memory_order_acq_rel)) InstallNetworkBlocker();
     bool stateChanged = SampleState();
     ApplyState();
     bool changed = false;
@@ -405,6 +543,7 @@ void Start() {
     outcomes = [NSMutableArray arrayWithCapacity:kHookCount];
     stateHistory = [NSMutableArray array];
     fatalAlerts = [NSMutableArray array];
+    blockedRequests = [NSMutableArray array];
     for (size_t i = 0; i < kHookCount; ++i) [outcomes addObject:@"pending"];
     runtimeConfigPath = [rootDirectory stringByAppendingPathComponent:@"IrisCompanion.json"];
     runtimeConfigPresent = [[NSFileManager defaultManager] fileExistsAtPath:runtimeConfigPath];
@@ -415,7 +554,7 @@ void Start() {
         id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
         if (![object isKindOfClass:[NSDictionary class]]) { Log(@"Invalid runtime configuration; disabled."); Stop(); return; }
         config = object;
-        for (NSString *key in @[@"enabled", @"forceLocalState", @"installRecoveredHooks", @"observeFatalAlerts"])
+        for (NSString *key in @[@"enabled", @"forceLocalState", @"installRecoveredHooks", @"observeFatalAlerts", @"blockIrisAuthRequests"])
             if (config[key] && ![config[key] isKindOfClass:[NSNumber class]]) {
                 Log(@"Invalid runtime boolean; disabled."); Stop(); return;
             }
@@ -424,6 +563,8 @@ void Start() {
     forceState = config[@"forceLocalState"] ? [config[@"forceLocalState"] boolValue] : true;
     installHooks = config[@"installRecoveredHooks"] ? [config[@"installRecoveredHooks"] boolValue] : true;
     observeFatalAlerts = config[@"observeFatalAlerts"] ? [config[@"observeFatalAlerts"] boolValue] : true;
+    blockAuthRequests.store(config[@"blockIrisAuthRequests"] ? [config[@"blockIrisAuthRequests"] boolValue] : true,
+                            std::memory_order_release);
     if (kStateOnlyBuild) {
         forceState = true;
         installHooks = false;
@@ -465,6 +606,9 @@ extern "C" __attribute__((visibility("default"))) void IrisCompanionStop() {
 #ifdef IRIS_COMPANION_TESTING
 extern "C" __attribute__((visibility("default"))) void IrisCompanionTestStart() { Start(); }
 extern "C" __attribute__((visibility("default"))) void IrisCompanionTestTick() { Tick(); }
+extern "C" __attribute__((visibility("default"))) bool IrisCompanionTestBlockedURL(const char *url) {
+    return url && IsBlockedAuthURL([NSURL URLWithString:@(url)]);
+}
 #else
 __attribute__((constructor)) static void Bootstrap() {
     dispatch_async(dispatch_get_main_queue(), ^{ @autoreleasepool { Start(); } });

@@ -2,5 +2,6 @@
   "enabled": true,
   "forceLocalState": true,
   "installRecoveredHooks": false,
-  "observeFatalAlerts": true
+  "observeFatalAlerts": true,
+  "blockIrisAuthRequests": true
 }

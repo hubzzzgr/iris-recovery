@@ -13,8 +13,8 @@ python3 tests/make-fixture-config.py build/smoke/fixture.dylib build/smoke/confi
 "$clang" "${flags[@]}" -dynamiclib -DIRIS_COMPANION_TESTING -I build/smoke/config Sources/IrisCompanion.mm -o build/smoke/companion.dylib
 "$clang" "${flags[@]}" -dynamiclib -DIRIS_COMPANION_TESTING -I build/smoke/config/reject Sources/IrisCompanion.mm -o build/smoke/reject.dylib
 "$clang" "${flags[@]}" -dynamiclib -DIRIS_COMPANION_TESTING -DIRIS_COMPANION_STATE_ONLY -I build/smoke/config Sources/IrisCompanion.mm -o build/smoke/state-only.dylib
-"$clang" "${flags[@]}" tests/host.mm -o build/smoke/host
-for mode in normal conflict reject state-only; do
+"$clang" "${flags[@]}" tests/host.mm tests/network-checks.mm -o build/smoke/host
+for mode in normal conflict reject state-only network-off; do
   library=companion
   [[ "$mode" != reject ]] || library=reject
   [[ "$mode" != state-only ]] || library=state-only

@@ -27,6 +27,41 @@ adds the loaded image base and checks access before each state update.
 
 ## Attempted behavior
 
+The current revision also blocks the exact observed auth host
+`authapi.eintim.dev` by default. It wraps the four `NSURLSession` data-task
+factories accepting a URL/request, with or without a completion handler, and
+cancels matching tasks immediately after creation while they are suspended.
+URL paths, query values, headers and bodies are neither inspected nor logged.
+Other hosts use the original factories. `Sources/NetworkPolicy.h` centralizes
+the host and covered selectors; the existing UUID/code validation must pass
+before these wrappers are installed. New loaded images trigger another scan
+for directly implemented factory methods on NSURLSession subclasses.
+
+Blocked tasks retain Foundation's real cancellation behavior, including its
+original completion/delegate callbacks with `NSURLErrorCancelled`. This stops
+the observed HTTP transport; it does not establish an authenticated Iris
+session or prove that Iris accepts cancellation. Code: 1 and Snapchat login
+remain device-unverified for this revision. Raw sockets, other networking APIs,
+upload/download factories, redirects from an initially unrelated host and tasks
+already running before installation are outside this blocker's coverage. It
+is not a system firewall or a claim that every possible Iris transport is blocked.
+
+Reports include the blocker installation status, exact host, cancelled-task
+count, whether each task was suspended, and module-relative request stacks.
+These stacks are captured before the asynchronous network boundary, so the
+device inspector does not need to expose them. Records are capped at 32.
+`blockIrisAuthRequests: false` restores pass-through behavior at the next launch.
+The existing disable/stop controls turn the policy off and restore owned
+factory implementations; foreign replacements are preserved. Wrapper blocks
+remain allocated for in-flight calls. Already-cancelled tasks stay cancelled.
+
+The native smoke uses a loopback-only HTTP server and a test-only blocked host.
+It checks zero target TCP connections for all four factories, normal cancellation
+callbacks, unrelated-host delivery, opt-out, bad-target rejection and rollback.
+No smoke request is sent to Iris or Snapchat. API behavior references:
+[task lifecycle](https://developer.apple.com/documentation/foundation/urlsessiontask),
+[cancellation](https://developer.apple.com/documentation/foundation/urlsessiontask/cancel()).
+
 1. Wait for the matching loaded image and pin its lifetime.
 2. Validate its UUID, segments, predicate/replacement bytes, and writable slots.
 3. Save the current status/expiration. Once per second, release-store status `1`
@@ -114,6 +149,7 @@ Optional `Documents/IrisCompanion.json` in the host app's sandbox:
   "forceLocalState": true,
   "installRecoveredHooks": true,
   "observeFatalAlerts": true,
+  "blockIrisAuthRequests": true,
   "preferences": { "iris_disable_ads_enabled": true }
 }
 ```

@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <cassert>
 #include <cstring>
+void TestIrisNetworkBlocker(bool expectBlocked);
 
 static int ConflictingReplacement(id, SEL) { return 99; }
 // macOS fixture only: exercise the runtime observer without UIKit or a device.
@@ -39,17 +40,23 @@ int main(int argc, const char **argv) {
         auto start = reinterpret_cast<void (*)()>(dlsym(companion, "IrisCompanionTestStart"));
         auto tick = reinterpret_cast<void (*)()>(dlsym(companion, "IrisCompanionTestTick"));
         auto stop = reinterpret_cast<void (*)()>(dlsym(companion, "IrisCompanionStop"));
+        auto blockedURL = reinterpret_cast<bool (*)(const char *)>(dlsym(companion, "IrisCompanionTestBlockedURL"));
         assert(start && tick && stop);
+        assert(blockedURL && blockedURL("https://127.0.0.1:443/api/internal/argos"));
+        assert(blockedURL("http://127.0.0.1./other-path"));
+        assert(!blockedURL("https://127.0.0.1.evil.invalid/api/internal/argos"));
+        assert(!blockedURL("http://localhost/api/internal/argos") && !blockedURL(nullptr));
         NSString *testRoot = @(getenv("IRIS_COMPANION_TEST_ROOT"));
         NSString *reportPath = [testRoot stringByAppendingPathComponent:@"Library/Caches/IrisCompanion-report.json"];
         bool stateOnly = !strcmp(argv[3], "state-only");
-        if (stateOnly) {
+        bool networkOff = !strcmp(argv[3], "network-off");
+        if (stateOnly || networkOff) {
             NSString *documents = [testRoot stringByAppendingPathComponent:@"Documents"];
             [[NSFileManager defaultManager] createDirectoryAtPath:documents withIntermediateDirectories:YES
                 attributes:nil error:nullptr];
             // The dedicated build must override these conflicting feature flags.
-            NSDictionary *conflictingConfig = @{@"installRecoveredHooks": @YES,
-                @"forceLocalState": @NO, @"observeFatalAlerts": @NO};
+            NSDictionary *conflictingConfig = stateOnly ? @{@"installRecoveredHooks": @YES,
+                @"forceLocalState": @NO, @"observeFatalAlerts": @NO} : @{@"blockIrisAuthRequests": @NO};
             NSData *configData = [NSJSONSerialization dataWithJSONObject:conflictingConfig options:0 error:nullptr];
             assert([configData writeToFile:[documents stringByAppendingPathComponent:@"IrisCompanion.json"] atomically:YES]);
         }
@@ -57,10 +64,12 @@ int main(int argc, const char **argv) {
         if (!strcmp(argv[3], "reject")) {
             assert(*status == 0 && *expiration == 0);
             assert(send(child, selector) == 7);
+            TestIrisNetworkBlocker(false);
             puts("PASS: mismatched fingerprint rejected without writes");
             return 0;
         }
         assert(*status == 1 && *expiration == 0x7fffffffffffffffULL);
+        TestIrisNetworkBlocker(!networkOff);
         if (stateOnly) {
             assert(send(child, selector) == 7 && send(parent, selector) == 7);
             assert(send(childClass, classSelector) == 10 && send(parentClass, classSelector) == 10);
@@ -76,9 +85,11 @@ int main(int argc, const char **argv) {
             assert([report[@"runtime_config_present"] isEqual:@YES]);
             assert([report[@"session_id"] length] > 0);
             assert([report[@"fatal_alerts"] count] == 1 && alertCalls == 1);
+            assert([report[@"iris_auth_tasks_cancelled"] isEqual:@4]);
             tick();
             assert(send(child, selector) == 7);
             stop();
+            TestIrisNetworkBlocker(false);
             assert(*status == 0 && *expiration == 0);
             assert(method_getImplementation(class_getClassMethod([UIAlertController class], alertSelector)) == originalAlert);
             puts("PASS: state-only build ignores conflicting feature flags, installs zero recovered hooks, persists fatal capture synchronously, and rolls back");
@@ -104,7 +115,13 @@ int main(int argc, const char **argv) {
         assert([reportText rangeOfString:@"private fixture text"].location == NSNotFound);
         assert([reportText rangeOfString:@"Iris encountered"].location == NSNotFound);
         assert([report[@"build_profile"] isEqual:@"configurable"]);
-        assert([report[@"runtime_config_loaded"] isEqual:@NO]);
+        assert([report[@"runtime_config_loaded"] isEqual:@(networkOff)]);
+        assert([report[@"iris_auth_block_enabled"] isEqual:@(!networkOff)]);
+        assert([report[@"iris_auth_tasks_cancelled"] isEqual:@(networkOff ? 0 : 4)]);
+        for (NSDictionary *event in report[@"iris_auth_block_events"]) {
+            assert([event[@"suspended_before_cancel"] isEqual:@YES]);
+            assert([event[@"request_frames"] count] > 0);
+        }
         tick(); tick();
         assert(send(child, selector) == 8); // No double wrapping.
         *status = 5;
@@ -116,6 +133,7 @@ int main(int argc, const char **argv) {
             class_replaceMethod(childClass, selector, reinterpret_cast<IMP>(ConflictingReplacement), "i@:");
         }
         stop(); stop(); tick();
+        TestIrisNetworkBlocker(false);
         assert(method_getImplementation(class_getClassMethod([UIAlertController class], alertSelector)) == originalAlert);
         [UIAlertController alertControllerWithTitle:@"Iris Fatal Error" message:@"Code: 3" preferredStyle:1];
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
