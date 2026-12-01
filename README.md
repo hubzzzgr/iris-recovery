@@ -1,33 +1,131 @@
-# Iris offline rebuild
+# Iris companion (experimental)
 
-This standalone ARM64 dylib targets iOS 15.0 and later. It opens Iris settings from the header gear and stores them on the device. Iris settings require no account, product key, or backend.
+An ARM64 iOS 15+ companion **loaded alongside the original `iris.dylib`**.
+It attempts to remove local account gating using the measured status and raw
+expiration globals, then installs recovered Iris replacement functions through
+the Objective-C runtime. It does not replace Iris or reproduce its features.
 
-## Recovered behavior
+**This is an experiment, not a verified complete login bypass.** Source recovery
+provided 61 complete hook pairs out of 250 direct wrapper sites. The other 189
+rows require 275 unresolved class/selector values and are not installed. Neither
+the real startup sequence nor Snapchat compatibility was established. A successful
+compile or desktop smoke check does not establish iOS feature access.
 
-- The header accessory uses `SIGHeader` layout, window attachment, trait and item-transition callbacks. Its gear has priority in hit testing. Other touches fall through to the host.
-- The title, subtitle and switches support independent colors. Settings from the earlier JSON rebuild still import, and the subtitle inherits the title color until it has its own color setting.
-- Pull to Refresh offers a spinner tint, five rainbow palettes and a custom three-color palette. The settings page includes a UIKit preview. The effect applies to standard `UIRefreshControl` views. Animation follows the system Reduce Motion setting.
-- Media saves a photo or video you select in Files to the main Photos library or a named album. It can extract M4A audio from a selected audio or video file and open the iOS share sheet. **Share from Photos** opens the system photo picker for one item at a time. Named albums require the host to declare Photos access and permission to be granted in iOS.
-- **App permissions in Settings** opens the host app’s iOS settings, where you can change location and Photos permissions.
-- Transfer supports versioned JSON files and QR codes. **Show settings QR** displays a shareable image. **Import QR from Photos** reads a QR image you select. QR import applies the supported appearance settings and resets omitted appearance fields to their defaults. JSON import updates the fields present in the file.
-- The Iris app icon option appears when the host bundle supplies the original `icon_iris2` alternate icon and iOS reports support.
+## Exact target
 
-| Recovered evidence | Source |
-| --- | --- |
-| Header registration at `0x34b578`, touch handling at `0x34ad24`, and overlay at `0x3c1ee4` | `Sources/IrisHeader.m` |
-| Appearance preference strings and the `IRS1` Zstandard envelope at `0x34ffa4` and `0x3533b8` | `Sources/IrisPreferences.m` |
-| QR rendering at `0x34ffa4` and alternate icon API call at `0x3a2228` | `Sources/IrisSettingsViewController.m` |
-| Refresh theme and rainbow rendering at `0x3d3804`, `0x3d5854` and `0x3d77a4` | `Sources/IrisRefresh.m` |
-| Photos asset and album requests at `0x325f48` and `0x3268b8`, and M4A export at `0x41a670` | `Sources/IrisMediaViewController.m` |
+- Original SHA-256: `af6f1745d4499da643b7726171852541e3ff75c951ad62f594bf880055026a76`
+- Original Mach-O UUID: `A941E5EF-4E18-3EB4-BDA9-C674E163432A`
+- Thin ARM64, image base zero, minimum iOS 15.0.
+- Build-specific values, recovered pairs, original code bytes, and unresolved
+  identifiers are centralized in `config/target.json`.
+- Runtime matching uses UUID, zero-based segment layout, original code
+  fingerprints, and mapped page permissions. Re-signing changes the file digest,
+  so the runtime does not compare the entire on-disk SHA-256.
 
-Feature parity is incomplete. The refresh visuals use UIKit and Core Animation. Support for Snapchat’s custom ghost animation remains unverified. The media tools operate on explicitly selected items. Automatic media capture, chat features, and original location features remain absent. Operation in Snapchat still needs device testing against a compatible host version.
+The exact addresses are measured **RVAs**, never fixed runtime VAs. The companion
+adds the loaded image base and checks access before each state update.
 
-QR and JSON transfers include the header and refresh preferences. The original app resets all of its settings on QR import, so a QR exported by this rebuild can reset other settings if imported into the original.
+## Attempted behavior
+
+1. Wait for the matching loaded image and pin its lifetime.
+2. Validate its UUID, segments, predicate/replacement bytes, and writable slots.
+3. Save the current status/expiration. Once per second, release-store status `1`
+   and raw expiration `INT64_MAX`. These inputs passed earlier synthetic predicate
+   fixtures; their complete meaning on a device is unverified.
+4. Resolve each known class/selector against the actual host. Use its runtime
+   encoding and install Iris's corresponding original replacement. Preserve the
+   prior IMP in the measured Iris original-function slot. Inherited methods get
+   a subclass override. Missing/ambiguous methods and occupied slots are skipped.
+5. Write diagnostics without tokens, passwords, Keychain data, or HTTP traffic.
+
+The recovered pairs include ad configuration, Iris navigation integration,
+status-bar appearance, alternate icons, and landing-page customizations. They
+do **not** establish complete media/chat/location feature support. No unknown
+class/selector names, response data, token contents, or string layouts are guessed.
+Runtime text pages and the original file are not patched.
 
 ## Build
 
-Run `bash scripts/build-ios.sh` on macOS with Xcode and the iPhoneOS SDK. The script fetches and verifies the pinned Zstandard source if needed. Set `IRIS_ZSTD_DIR` to use an existing extraction of Zstandard 1.5.7.
+No Theos, substrate library, or third-party native dependencies are required.
+Use macOS with Xcode's iPhoneOS SDK:
 
-On Windows, run `scripts/build-ios.ps1` with `-ToolchainBin`, `-Sdk`, and `-Zstd` pointing to the Windows ARM64 iOS Clang/LLD `bin` directory, the iPhoneOS SDK root, and the extracted Zstandard source root respectively. The Windows build was developed with the pinned LLVM 19 toolchain and the iPhoneOS 16.5 SDK from [TheosWin releases](https://github.com/CacheW/TheosWin/releases).
+```sh
+bash scripts/build-ios.sh
+bash scripts/smoke-macos.sh  # Native Apple Silicon smoke, not an iOS device test
+```
 
-Both scripts produce `build/iris.dylib`, `build/SHA256SUMS` and `build/Zstandard-LICENSE.txt`. GitHub Actions uses the macOS script and uploads the same files as `iris-ios-arm64`. The Windows artifact is unsigned.
+Output: `build/IrisCompanion.dylib` (ARM64, ad-hoc signed), SHA-256, exported
+symbols, dependencies, and recorded Xcode/SDK/compiler versions. Actions pins
+checkout v4.2.2 and upload-artifact v4.6.2 by immutable commit SHA. Xcode is the
+runner's installed toolchain; the build records its exact version rather than
+claiming a fixed SDK or bit-reproducible output.
+
+The macOS smoke harness builds a separate fixture dylib, derives its UUID/RVAs
+from that artifact, and exercises the same companion implementation. It checks
+state writes, inherited instance/class hooks, original IMP calls, repeated ticks,
+rollback, preservation of third-party changes, and rejection of bad fingerprints.
+
+## Add to a sideloadable IPA
+
+1. Keep the original matching `iris.dylib` and its dependencies in the app.
+2. Add `IrisCompanion.dylib` through the IPA patcher's **inject dylib** operation.
+   Merely copying a file into the bundle does not load it. A typical placement
+   is `Payload/<App>.app/Frameworks/IrisCompanion.dylib` with a corresponding
+   `LC_LOAD_DYLIB` path of `@executable_path/Frameworks/IrisCompanion.dylib`.
+3. Re-sign the complete patched app with your sideloading tool. The build's ad-hoc
+   signature is not a device provisioning signature. The final IPA and device
+   installation are not performed by this repository.
+4. Launch and inspect `Library/Caches/IrisCompanion-report.json` in the app sandbox.
+   Also collect `Library/Caches/IrisCompanion.log` and the actual Snapchat/iOS
+   version. The report distinguishes installed, absent, ambiguous, and occupied
+   hooks and explicitly retains the unresolved counts.
+
+## Controls and rollback
+
+Optional `Documents/IrisCompanion.json` in the host app's sandbox:
+
+```json
+{
+  "enabled": true,
+  "forceLocalState": true,
+  "installRecoveredHooks": true,
+  "preferences": { "iris_disable_ads_enabled": true }
+}
+```
+
+Without that file the experiment enables local state override and recovered
+hooks, while preserving existing feature preferences. Only the documented ad
+preference is accepted from `preferences`; the example enables it explicitly.
+That preference persists in the host's defaults and can be set back to false.
+
+To disable immediately, create `Documents/IrisCompanion.disable`; the next tick
+stops the timer and restores companion-owned IMPs and state values that still
+equal its forced values. Alternatively call exported `IrisCompanionStop()`.
+Original-function slots and the image pin are retained for in-flight calls.
+This is best-effort rollback, not a safe dynamic-unload interface. Fully quit the
+app and remove the companion load command/file to remove it completely. Remove
+the disable file and relaunch to restart. `enabled: false` disables at next launch.
+
+State polling can race Iris's own transitions between ticks. Original startup
+side effects, protection lifecycle, remote authentication, full feature parity,
+and successful access to Iris's settings remain unverified.
+
+## Repository replacement
+
+The requested content replacement preserves the prior history. The baseline
+before this experiment is commit `73f73db751e67b53440c296eaecaaea50e39b867`.
+Restore its tree in a new commit to recover the previous offline-rebuild project.
+
+## Evidence provenance
+
+The generation input was the supplied binary and saved
+`analysis/companion-tables.json`, `IRIS-AUTH-STATE-FOLLOWUP.md`, and predicate
+fixtures. The binary is not redistributed here. From the original workspace:
+
+```sh
+python3 companion/scripts/generate.py --export-evidence .
+python3 companion/scripts/validate-state.py
+```
+
+The second command requires that workspace's pinned Capstone 5.0.6 and Unicorn
+2.1.2 analysis dependencies; it is not a build dependency or a device login test.

@@ -1,24 +1,37 @@
-name: Build Iris iOS dylib
-
+name: Build Iris companion
 on:
   push:
+    branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-
+concurrency:
+  group: iris-companion-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - name: Compile ARM64 iOS dylib
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build ARM64 iOS companion
         run: bash scripts/build-ios.sh
-      - uses: actions/upload-artifact@v4
+      - name: Native runtime smoke checks
+        run: bash scripts/smoke-macos.sh
+      - name: Upload companion and verification records
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: iris-ios-arm64
+          name: IrisCompanion-arm64
           path: |
-            build/iris.dylib
+            build/IrisCompanion.dylib
+            build/IrisCompanion.json
+            build/README.md
             build/SHA256SUMS
-            build/Zstandard-LICENSE.txt
+            build/toolchain.txt
+            build/file.txt
+            build/dependencies.txt
+            build/exports.txt
+            build/smoke/home-*/Library/Caches/*
           if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "forceLocalState": true,
+  "installRecoveredHooks": true,
+  "preferences": {
+    "iris_disable_ads_enabled": true
+  }
+}
