@@ -13,6 +13,50 @@ compile or desktop smoke check does not establish iOS feature access.
 
 ## Exact target
 
+### Native login-wrapper pass-through patch
+
+The device request stack now identifies Iris's native register-save wrapper at
+RVA `0x2a4bc`, returning from its callback at `0x2a560`. Cancelling its Argos
+task is followed by the same fatal alert, so the transport block alone does not
+fix login. A separate exact-build **file patch to `iris.dylib`** skips the
+wrapper's callback while preserving the existing original-function continuation.
+Keep the companion already installed; replace the original Iris file in the
+IPA with the generated patched Iris file, then re-sign the complete app.
+
+The only changed instruction is at RVA/file offset `0x2a55c`:
+`4b ee ff 97` (`bl #0x25e88`) becomes `1f 20 03 d5` (`nop`). The wrapper's
+zero-initialized control flag then takes its existing restore/prologue path
+and branches through the existing runtime slot at RVA `0x58a310`. No network
+response, credential, success status or token is invented. The exact original
+wrapper bytes and build identity are in `config/login-pass-through.json`.
+
+Generate and verify from this companion directory, with the original binary
+one directory above it:
+
+```sh
+python3 scripts/patch-login-pass-through.py --input ../iris.dylib --output build/login-pass-through/iris.dylib
+python3 -m venv build/patch-venv
+build/patch-venv/bin/python -m pip install --only-binary=:all: -r tests/requirements-login-patch.txt
+build/patch-venv/bin/python scripts/verify-login-pass-through.py --input ../iris.dylib --output build/login-pass-through/verification.json
+```
+
+The generated file SHA-256 is
+`fa2907e3df9a7ae5ad4bccfbaed4b29c6adf05b0d08f20adbc72be56b81cdcd9`
+before app re-signing. The script refuses an unknown source build or in-place
+modification. The original file is preserved. To roll back, restore that
+original and re-sign, or generate a byte-exact restored file:
+
+```sh
+python3 scripts/patch-login-pass-through.py --undo --input build/login-pass-through/iris.dylib --output build/login-pass-through/iris-restored.dylib
+```
+
+Local checks passed: the original callback-entry control plus 16 patched
+register/NZCV fixtures, byte-exact rollback, rejection of an altered input, and
+all 252 companion fingerprints preserved. The fixture uses a **synthetic**
+continuation pointer; the real runtime slot value and successful Snapchat login
+remain device-unverified. The changed file requires re-signing. GitHub verifies
+the measured wrapper fixture without redistributing the original Iris binary.
+
 - Original SHA-256: `af6f1745d4499da643b7726171852541e3ff75c951ad62f594bf880055026a76`
 - Original Mach-O UUID: `A941E5EF-4E18-3EB4-BDA9-C674E163432A`
 - Thin ARM64, image base zero, minimum iOS 15.0.

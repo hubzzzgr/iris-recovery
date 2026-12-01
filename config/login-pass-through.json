@@ -1,0 +1,35 @@
+{
+  "name": "iris-native-login-passthrough",
+  "input_sha256": "af6f1745d4499da643b7726171852541e3ff75c951ad62f594bf880055026a76",
+  "output_sha256": "fa2907e3df9a7ae5ad4bccfbaed4b29c6adf05b0d08f20adbc72be56b81cdcd9",
+  "uuid": "a941e5ef4e183eb4bda9c674e163432a",
+  "architecture": "arm64",
+  "address_kind": "RVA; preferred image base zero",
+  "patch": {
+    "rva": "0x2a55c",
+    "file_offset": "0x2a55c",
+    "original_hex": "4beeff97",
+    "replacement_hex": "1f2003d5",
+    "original_instruction": "bl #0x25e88",
+    "replacement_instruction": "nop"
+  },
+  "hook": {
+    "entry_rva": "0x2a4bc",
+    "end_rva": "0x2a6a8",
+    "original_hex": "ff430cd1e00700a9e20f01a9e41702a9e61f03a9e82704a9ea2f05a9ec3706a9ee3f07a9f04708a9f24f09a9f4570aa9f65f0ba9f8670ca9fa6f0da9fc770ea9fe7b00f9e9430c91e97f00f909423bd5e98300f9090080d2e98700f9e08708ade28f09ade4970aade69f0bade8a70cadeaaf0dadecb70eadeebf0fadf0c710adf2cf11adf4d712adf6df13adf8e714adfaef15adfcf716adfeff17ade00300914beeff97e98740f9490000b42a000014e08748ade28f49ade4974aade69f4bade8a74cadeaaf4dadecb74eadeebf4fadf0c750adf2cf51adf4d752adf6df53adf8e754adfaef55adfcf756adfeff57ade98340f909421bd5e00740a9e20f41a9e41742a9e61f43a9e82744a9ea2f45a9ec3746a9ee3f47a9f04748a9f24f49a9f4574aa9f65f4ba9f8674ca9fa6f4da9fc774ea9fe7b40f9ff430c91ff4305d1fc6f0fa9fa6710a9112b0090318a41f920021fd6e08748ade28f49ade4974aade69f4bade8a74cadeaaf4dadecb74eadeebf4fadf0c750adf2cf51adf4d752adf6df53adf8e754adfaef55adfcf756adfeff57ade98340f909421bd5e00740a9e20f41a9e41742a9e61f43a9e82744a9ea2f45a9ec3746a9ee3f47a9f04748a9f24f49a9f4574aa9f65f4ba9f8674ca9fa6f4da9fc774ea9fe7b40f9ff430c91112b0090318a41f920021fd6",
+    "original_sha256": "292d4e41a336b5725ef8428a025d330f53e8d8b868b5963f69084ee7b1e89f92",
+    "callback_rva": "0x25e88",
+    "continuation_slot_rva": "0x58a310",
+    "passthrough_branch_rva": "0x2a60c",
+    "replayed_prologue_rva": "0x2a5f8",
+    "replayed_prologue_hex": "ff4305d1fc6f0fa9fa6710a9",
+    "saved_frame_size": 784,
+    "original_stack_frame_size": 336
+  },
+  "evidence": {
+    "request_report": "analysis/device-2026-12-01-0632/IrisCompanion-report.json",
+    "reported_request_return_rva": "0x2a560",
+    "callback_behavior": "Removed; no fabricated authentication response",
+    "continuation_limit": "Real continuation slot value and Snapchat execution remain device-unverified"
+  }
+}
