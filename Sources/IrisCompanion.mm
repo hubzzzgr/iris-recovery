@@ -6,7 +6,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include <mach/vm_map.h>
 #include <dlfcn.h>
 #include <atomic>
 #include <vector>
@@ -62,12 +62,12 @@ bool Accessible(uintptr_t address, size_t length, vm_prot_t required) {
     if (!length || address > UINTPTR_MAX - length) return false;
     uintptr_t cursor = address, end = address + length;
     while (cursor < end) {
-        mach_vm_address_t region = cursor;
-        mach_vm_size_t size = 0;
+        vm_address_t region = cursor;
+        vm_size_t size = 0;
         vm_region_basic_info_data_64_t info{};
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t object = MACH_PORT_NULL;
-        kern_return_t result = mach_vm_region(mach_task_self(), &region, &size,
+        kern_return_t result = vm_region_64(mach_task_self(), &region, &size,
             VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object);
         if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
         if (result != KERN_SUCCESS || region > cursor || !size || region > UINTPTR_MAX - size ||
