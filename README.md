@@ -71,6 +71,19 @@ checkout v4.2.2 and upload-artifact v4.6.2 by immutable commit SHA. Xcode is the
 runner's installed toolchain; the build records its exact version rather than
 claiming a fixed SDK or bit-reproducible output.
 
+The same build also produces `build/state-only/IrisCompanion.dylib`. This
+dedicated control keeps local-state override and fatal observation enabled and
+never installs recovered feature hooks, even when a runtime file requests them.
+It preserves `enabled: false`, the disable-file control, target validation and
+rollback. Replace the existing companion with this variant for the isolation
+test; keep the original matching `iris.dylib`. No runtime JSON edit is needed.
+The report must identify `build_profile: "state-only"`,
+`recovered_hooks_enabled: false` and `hooks_installed_by_companion: 0`.
+This control does not remove hooks installed by Iris itself or fix the fatal
+condition. Each variant has separate SHA-256, architecture/signature checks,
+export and dependency records. The native fixture tests the locked profile
+against a runtime configuration that requests the opposite behavior.
+
 The macOS smoke harness builds a separate fixture dylib, derives its UUID/RVAs
 from that artifact, and exercises the same companion implementation. It checks
 state writes, inherited instance/class hooks, original IMP calls, repeated ticks,

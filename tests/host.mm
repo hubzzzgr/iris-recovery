@@ -40,6 +40,19 @@ int main(int argc, const char **argv) {
         auto tick = reinterpret_cast<void (*)()>(dlsym(companion, "IrisCompanionTestTick"));
         auto stop = reinterpret_cast<void (*)()>(dlsym(companion, "IrisCompanionStop"));
         assert(start && tick && stop);
+        NSString *testRoot = @(getenv("IRIS_COMPANION_TEST_ROOT"));
+        NSString *reportPath = [testRoot stringByAppendingPathComponent:@"Library/Caches/IrisCompanion-report.json"];
+        bool stateOnly = !strcmp(argv[3], "state-only");
+        if (stateOnly) {
+            NSString *documents = [testRoot stringByAppendingPathComponent:@"Documents"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:documents withIntermediateDirectories:YES
+                attributes:nil error:nullptr];
+            // The dedicated build must override these conflicting feature flags.
+            NSDictionary *conflictingConfig = @{@"installRecoveredHooks": @YES,
+                @"forceLocalState": @NO, @"observeFatalAlerts": @NO};
+            NSData *configData = [NSJSONSerialization dataWithJSONObject:conflictingConfig options:0 error:nullptr];
+            assert([configData writeToFile:[documents stringByAppendingPathComponent:@"IrisCompanion.json"] atomically:YES]);
+        }
         start();
         if (!strcmp(argv[3], "reject")) {
             assert(*status == 0 && *expiration == 0);
@@ -48,6 +61,29 @@ int main(int argc, const char **argv) {
             return 0;
         }
         assert(*status == 1 && *expiration == 0x7fffffffffffffffULL);
+        if (stateOnly) {
+            assert(send(child, selector) == 7 && send(parent, selector) == 7);
+            assert(send(childClass, classSelector) == 10 && send(parentClass, classSelector) == 10);
+            [UIAlertController alertControllerWithTitle:@"Iris Fatal Error" message:@"Code: 1" preferredStyle:1];
+            // No run-loop drain: the main-thread fatal event must already be persisted.
+            NSData *data = [NSData dataWithContentsOfFile:reportPath];
+            NSDictionary *report = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+            assert([report[@"build_profile"] isEqual:@"state-only"]);
+            assert([report[@"recovered_hooks_enabled"] isEqual:@NO]);
+            assert([report[@"hooks_installed_by_companion"] isEqual:@0]);
+            assert([report[@"local_state_override_enabled"] isEqual:@YES]);
+            assert([report[@"runtime_config_loaded"] isEqual:@YES]);
+            assert([report[@"runtime_config_present"] isEqual:@YES]);
+            assert([report[@"session_id"] length] > 0);
+            assert([report[@"fatal_alerts"] count] == 1 && alertCalls == 1);
+            tick();
+            assert(send(child, selector) == 7);
+            stop();
+            assert(*status == 0 && *expiration == 0);
+            assert(method_getImplementation(class_getClassMethod([UIAlertController class], alertSelector)) == originalAlert);
+            puts("PASS: state-only build ignores conflicting feature flags, installs zero recovered hooks, persists fatal capture synchronously, and rolls back");
+            return 0;
+        }
         assert(send(child, selector) == 8 && send(parent, selector) == 7);
         assert(send(childClass, classSelector) == 12 && send(parentClass, classSelector) == 10);
         NSDictionary *alert = [UIAlertController alertControllerWithTitle:@"Iris Fatal Error"
@@ -58,9 +94,6 @@ int main(int argc, const char **argv) {
             [UIAlertController alertControllerWithTitle:@"Iris Fatal Error" message:@"Code: 2" preferredStyle:1];
         [UIAlertController alertControllerWithTitle:@"Other dialog" message:@"private fixture text" preferredStyle:0];
         assert(alertCalls == 11); // All calls reach the original, including after the capture cap.
-        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-        NSString *reportPath = [@(getenv("IRIS_COMPANION_TEST_ROOT"))
-            stringByAppendingPathComponent:@"Library/Caches/IrisCompanion-report.json"];
         NSData *reportData = [NSData dataWithContentsOfFile:reportPath];
         NSDictionary *report = [NSJSONSerialization JSONObjectWithData:reportData options:0 error:nullptr];
         NSArray *alerts = report[@"fatal_alerts"];
@@ -70,6 +103,8 @@ int main(int argc, const char **argv) {
         NSString *reportText = [[NSString alloc] initWithData:reportData encoding:NSUTF8StringEncoding];
         assert([reportText rangeOfString:@"private fixture text"].location == NSNotFound);
         assert([reportText rangeOfString:@"Iris encountered"].location == NSNotFound);
+        assert([report[@"build_profile"] isEqual:@"configurable"]);
+        assert([report[@"runtime_config_loaded"] isEqual:@NO]);
         tick(); tick();
         assert(send(child, selector) == 8); // No double wrapping.
         *status = 5;
@@ -88,6 +123,7 @@ int main(int argc, const char **argv) {
         report = [NSJSONSerialization JSONObjectWithData:reportData options:0 error:nullptr];
         assert([report[@"fatal_alert_observer"] isEqual:@"restored"] && alertCalls == 12);
         assert([report[@"fatal_alerts"] count] == 8);
+        puts("PASS: fatal alert forwarding, synchronous persistence, capture limit, privacy and observer restoration");
         assert(*status == (conflict ? 9U : 0U) && *expiration == 0);
         assert(send(child, selector) == (conflict ? 99 : 7));
         assert(send(childClass, classSelector) == 10);

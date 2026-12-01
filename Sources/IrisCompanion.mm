@@ -18,17 +18,24 @@
 namespace {
 using namespace iris_config;
 constexpr size_t kHookCount = sizeof(kHooks) / sizeof(kHooks[0]);
+#ifdef IRIS_COMPANION_STATE_ONLY
+constexpr bool kStateOnlyBuild = true;
+#else
+constexpr bool kStateOnlyBuild = false;
+#endif
 std::atomic<const mach_header *> candidate{nullptr};
 const mach_header_64 *target = nullptr;
 uintptr_t base = 0;
 void *targetPin = nullptr; // Retained for process lifetime: installed IMPs belong to Iris.
 dispatch_source_t timer;
 bool started = false, stopped = false, rejected = false, stateSaved = false;
-bool forceState = true, installHooks = true;
+bool forceState = true, installHooks = !kStateOnlyBuild;
 bool observeFatalAlerts = true;
+bool runtimeConfigPresent = false, runtimeConfigLoaded = false;
 uint32_t savedStatus = 0;
 uint64_t savedExpiration = 0;
 NSString *rootDirectory, *reportPath, *logPath, *disablePath;
+NSString *runtimeConfigPath, *sessionID;
 NSMutableArray<NSString *> *outcomes;
 NSString *lastSummary;
 NSMutableArray<NSDictionary *> *stateHistory, *fatalAlerts;
@@ -128,7 +135,12 @@ void Report(NSString *phase) {
             @"selector": @(kHooks[i].selector), @"outcome": outcomes[i]}];
     NSBundle *bundle = [NSBundle mainBundle];
     NSMutableDictionary *report = [@{
-        @"report_schema": @2,
+        @"report_schema": @3,
+        @"build_profile": kStateOnlyBuild ? @"state-only" : @"configurable",
+        @"session_id": sessionID ?: @"not started",
+        @"runtime_config_path": runtimeConfigPath ?: @"not started",
+        @"runtime_config_present": @(runtimeConfigPresent),
+        @"runtime_config_loaded": @(runtimeConfigLoaded),
         @"phase": phase, @"experimental": @YES, @"device_behavior_verified": @NO,
         @"source_sha256": @(kSHA256), @"resolved_hook_rows": @(kHookCount),
         @"unresolved_hook_rows": @(kUnresolvedHooks), @"unresolved_name_values": @(kUnresolvedNames),
@@ -149,6 +161,13 @@ void Report(NSString *phase) {
     NSString *summary = [NSString stringWithFormat:@"%@: %lu hooks installed, %zu unresolved rows",
         phase, (unsigned long)installed.size(), kUnresolvedHooks];
     if (![lastSummary isEqualToString:summary]) { lastSummary = summary; Log(summary); }
+}
+
+void RecordFatalEvent(NSDictionary *event) {
+    [fatalAlerts addObject:event];
+    Log([NSString stringWithFormat:@"Observed Iris fatal alert: code=%@, state=%@; dialog unchanged.",
+        event[@"code"], event[@"state"]]);
+    Report(stopped ? @"stopped; fatal alert observed" : @"Iris fatal alert observed; cause unresolved");
 }
 
 NSDictionary *StateSnapshot() {
@@ -198,12 +217,9 @@ id ObservedAlertFactory(id self, SEL selector, NSString *title, NSString *messag
         NSDictionary *event = @{@"code": code ?: [NSNull null], @"state": StateSnapshot(),
             @"timestamp": @([[NSDate date] timeIntervalSince1970]),
             @"main_thread": @([NSThread isMainThread]), @"frames": frames};
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [fatalAlerts addObject:event];
-            Log([NSString stringWithFormat:@"Observed Iris fatal alert: code=%@, state=%@; dialog unchanged.",
-                event[@"code"], event[@"state"]]);
-            Report(stopped ? @"stopped; fatal alert observed" : @"Iris fatal alert observed; cause unresolved");
-        });
+        // Persist a main-thread event before returning the dialog to its caller.
+        if ([NSThread isMainThread]) RecordFatalEvent(event);
+        else dispatch_async(dispatch_get_main_queue(), ^{ RecordFatalEvent(event); });
     }
     return original ? original(self, selector, title, message, style) : nil;
 }
@@ -374,6 +390,7 @@ void Tick() {
 void Start() {
     if (started) return;
     started = true;
+    sessionID = [NSUUID UUID].UUIDString;
     NSString *home = NSHomeDirectory();
 #ifdef IRIS_COMPANION_TESTING
     if (const char *testRoot = getenv("IRIS_COMPANION_TEST_ROOT")) home = @(testRoot);
@@ -389,8 +406,10 @@ void Start() {
     stateHistory = [NSMutableArray array];
     fatalAlerts = [NSMutableArray array];
     for (size_t i = 0; i < kHookCount; ++i) [outcomes addObject:@"pending"];
-    NSString *configPath = [rootDirectory stringByAppendingPathComponent:@"IrisCompanion.json"];
-    NSData *data = [NSData dataWithContentsOfFile:configPath];
+    runtimeConfigPath = [rootDirectory stringByAppendingPathComponent:@"IrisCompanion.json"];
+    runtimeConfigPresent = [[NSFileManager defaultManager] fileExistsAtPath:runtimeConfigPath];
+    NSData *data = [NSData dataWithContentsOfFile:runtimeConfigPath];
+    if (runtimeConfigPresent && !data) { Log(@"Runtime configuration unreadable; disabled."); Stop(); return; }
     NSDictionary *config = @{};
     if (data) {
         id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
@@ -400,10 +419,22 @@ void Start() {
             if (config[key] && ![config[key] isKindOfClass:[NSNumber class]]) {
                 Log(@"Invalid runtime boolean; disabled."); Stop(); return;
             }
+        runtimeConfigLoaded = true;
     }
     forceState = config[@"forceLocalState"] ? [config[@"forceLocalState"] boolValue] : true;
     installHooks = config[@"installRecoveredHooks"] ? [config[@"installRecoveredHooks"] boolValue] : true;
     observeFatalAlerts = config[@"observeFatalAlerts"] ? [config[@"observeFatalAlerts"] boolValue] : true;
+    if (kStateOnlyBuild) {
+        forceState = true;
+        installHooks = false;
+        observeFatalAlerts = true;
+    }
+    if (!installHooks)
+        for (size_t i = 0; i < kHookCount; ++i)
+            outcomes[i] = kStateOnlyBuild ? @"disabled by state-only build" : @"disabled by configuration";
+    Log([NSString stringWithFormat:@"Session %@; profile=%@; runtime configuration %@; recovered hooks %@.",
+        sessionID, kStateOnlyBuild ? @"state-only" : @"configurable",
+        runtimeConfigLoaded ? @"loaded" : @"absent; defaults used", installHooks ? @"enabled" : @"disabled"]);
     if ((config[@"enabled"] && ![config[@"enabled"] boolValue]) ||
         [[NSFileManager defaultManager] fileExistsAtPath:disablePath]) { Stop(); return; }
     // Only the preference with recovered corresponding hooks is accepted here.
