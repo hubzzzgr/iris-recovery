@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 python3 scripts/generate.py --check
 python3 tests/test-config.py
+python3 scripts/prepare-runtime-login-patch.py --check
 {
   xcodebuild -version
   xcrun --sdk iphoneos --show-sdk-version
@@ -16,7 +17,8 @@ build_variant() {
   xcrun --sdk iphoneos clang++ -std=c++20 -arch arm64 -miphoneos-version-min=15.0 \
   -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
   -fobjc-arc -fblocks -fvisibility=hidden -Wall -Wextra -Werror -Wno-unused-parameter \
-  -I Sources -dynamiclib Sources/IrisCompanion.mm -framework Foundation \
+  -I Sources -dynamiclib Sources/IrisCompanion.mm Sources/RuntimeLoginPatch.mm Sources/LoginPatchPages.S -framework Foundation \
+  -Wl,-sectalign,__TEXT,__iris_patch,0x4000 \
   -Wl,-install_name,@rpath/IrisCompanion.dylib -Wl,-dead_strip \
   -Wl,-exported_symbol,_IrisCompanionStop "$@" -o "$output_dir/IrisCompanion.dylib"
   codesign --force --sign - "$output_dir/IrisCompanion.dylib"

@@ -1,0 +1,10 @@
+{
+  "source_sha256": "af6f1745d4499da643b7726171852541e3ff75c951ad62f594bf880055026a76",
+  "uuid": "a941e5ef4e183eb4bda9c674e163432a",
+  "page_size": 16384,
+  "page_rva": "0x28000",
+  "instruction_rva": "0x2a55c",
+  "original_page_sha256": "ea973ff7a60d8792f08a08507fae4d515b0aac89b12e42a08a2b6e9c07f57349",
+  "patched_page_sha256": "d118744299e7a475159aefd0d939e367d65df0065a19c2754eacf6efdf5a526a",
+  "target_execution_verified": false
+}

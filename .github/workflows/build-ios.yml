@@ -19,7 +19,9 @@ jobs:
           python3 -m venv build/patch-venv
           build/patch-venv/bin/python -m pip install --only-binary=:all: -r tests/requirements-login-patch.txt
       - name: Verify measured ARM64 wrapper and pass-through continuation
-        run: build/patch-venv/bin/python scripts/verify-login-pass-through.py --output build/login-pass-through-fixture.json
+        run: |
+          python3 scripts/prepare-runtime-login-patch.py --check
+          build/patch-venv/bin/python scripts/verify-login-pass-through.py --output build/login-pass-through-fixture.json
       - name: Upload patch recipe and controlled verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -4,6 +4,8 @@
 #import <objc/runtime.h>
 #include <TargetConfig.h>
 #include "NetworkPolicy.h"
+#include "RuntimeLoginPatch.h"
+#include "RuntimeLoginConfig.h"
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
@@ -33,6 +35,8 @@ dispatch_source_t timer;
 bool started = false, stopped = false, rejected = false, stateSaved = false;
 bool forceState = true, installHooks = !kStateOnlyBuild;
 bool observeFatalAlerts = true;
+bool patchNativeLogin = !kStateOnlyBuild;
+iris_login_patch::RuntimePatch loginPatch;
 bool runtimeConfigPresent = false, runtimeConfigLoaded = false;
 std::atomic<bool> blockAuthRequests{true};
 std::atomic<uint64_t> blockedAuthTasks{0};
@@ -146,7 +150,7 @@ void Report(NSString *phase) {
             @"selector": @(kHooks[i].selector), @"outcome": outcomes[i]}];
     NSBundle *bundle = [NSBundle mainBundle];
     NSMutableDictionary *report = [@{
-        @"report_schema": @4,
+        @"report_schema": @5,
         @"build_profile": kStateOnlyBuild ? @"state-only" : @"configurable",
         @"session_id": sessionID ?: @"not started",
         @"runtime_config_path": runtimeConfigPath ?: @"not started",
@@ -159,6 +163,14 @@ void Report(NSString *phase) {
         @"local_state_override_enabled": @(forceState),
         @"recovered_hooks_enabled": @(installHooks),
         @"fatal_alert_observer": alertObserverOutcome,
+        @"native_login_patch_enabled": @(patchNativeLogin),
+        @"native_login_patch": @{
+            @"installed": @(loginPatch.installed()), @"outcome": @(loginPatch.outcome()),
+            @"mach_error": @(loginPatch.error()),
+            @"mach_error_text": @(mach_error_string(loginPatch.error())),
+            @"instruction_rva": @(iris_login_patch::kInstructionRVA),
+            @"on_disk_iris_modified": @NO
+        },
         @"iris_auth_block_enabled": @(blockAuthRequests.load(std::memory_order_acquire)),
         @"iris_auth_blocker": networkBlockerOutcome,
         @"iris_auth_blocked_host": @(iris_network_policy::kAuthHost),
@@ -173,6 +185,11 @@ void Report(NSString *phase) {
         @"hook_outcomes": outcomes ?: @[], @"timestamp": @([[NSDate date] timeIntervalSince1970])
     } mutableCopy];
     if (target) report[@"image_base"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)base];
+    if (target && Address(iris_login_patch::kInstructionRVA, 4, VM_PROT_READ)) {
+        const auto *instruction = reinterpret_cast<const uint8_t *>(base + iris_login_patch::kInstructionRVA);
+        report[@"native_login_instruction_hex"] = [NSString stringWithFormat:@"%02x%02x%02x%02x",
+            instruction[0], instruction[1], instruction[2], instruction[3]];
+    }
     NSData *data = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nullptr];
     [data writeToFile:reportPath options:NSDataWritingAtomic error:nullptr];
     NSString *summary = [NSString stringWithFormat:@"%@: %lu hooks installed, %zu unresolved rows",
@@ -451,6 +468,7 @@ void Stop() {
     stopped = true;
     blockAuthRequests.store(false, std::memory_order_release);
     if (timer) { dispatch_source_cancel(timer); timer = nil; }
+    loginPatch.Restore();
     for (auto it = factoryHooks.rbegin(); it != factoryHooks.rend(); ++it) {
         Method method = class_getInstanceMethod(it->cls, it->selector);
         if (method && method_getImplementation(method) == it->replacement)
@@ -506,6 +524,11 @@ void Tick() {
         }
         Log(@"Matched target UUID and measured code fingerprints.");
         InstallAlertObserver();
+        if (patchNativeLogin) {
+            loginPatch.Install(base);
+            Log([NSString stringWithFormat:@"Native login patch: %s; Mach result %d (%s).",
+                loginPatch.outcome(), loginPatch.error(), mach_error_string(loginPatch.error())]);
+        }
     }
     if (networkScanNeeded.exchange(false, std::memory_order_acq_rel)) InstallNetworkBlocker();
     bool stateChanged = SampleState();
@@ -554,7 +577,7 @@ void Start() {
         id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
         if (![object isKindOfClass:[NSDictionary class]]) { Log(@"Invalid runtime configuration; disabled."); Stop(); return; }
         config = object;
-        for (NSString *key in @[@"enabled", @"forceLocalState", @"installRecoveredHooks", @"observeFatalAlerts", @"blockIrisAuthRequests"])
+        for (NSString *key in @[@"enabled", @"forceLocalState", @"installRecoveredHooks", @"observeFatalAlerts", @"blockIrisAuthRequests", @"patchNativeLogin"])
             if (config[key] && ![config[key] isKindOfClass:[NSNumber class]]) {
                 Log(@"Invalid runtime boolean; disabled."); Stop(); return;
             }
@@ -563,12 +586,18 @@ void Start() {
     forceState = config[@"forceLocalState"] ? [config[@"forceLocalState"] boolValue] : true;
     installHooks = config[@"installRecoveredHooks"] ? [config[@"installRecoveredHooks"] boolValue] : true;
     observeFatalAlerts = config[@"observeFatalAlerts"] ? [config[@"observeFatalAlerts"] boolValue] : true;
+    patchNativeLogin = config[@"patchNativeLogin"] ? [config[@"patchNativeLogin"] boolValue] : true;
+#ifdef IRIS_COMPANION_TESTING
+    // Runtime remapping has a separate signed-page fixture; this host uses a different image layout.
+    patchNativeLogin = false;
+#endif
     blockAuthRequests.store(config[@"blockIrisAuthRequests"] ? [config[@"blockIrisAuthRequests"] boolValue] : true,
                             std::memory_order_release);
     if (kStateOnlyBuild) {
         forceState = true;
         installHooks = false;
         observeFatalAlerts = true;
+        patchNativeLogin = false;
     }
     if (!installHooks)
         for (size_t i = 0; i < kHookCount; ++i)

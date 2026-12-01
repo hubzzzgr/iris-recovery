@@ -13,49 +13,65 @@ compile or desktop smoke check does not establish iOS feature access.
 
 ## Exact target
 
-### Native login-wrapper pass-through patch
+### Native login patch contained in the companion
 
-The device request stack now identifies Iris's native register-save wrapper at
-RVA `0x2a4bc`, returning from its callback at `0x2a560`. Cancelling its Argos
-task is followed by the same fatal alert, so the transport block alone does not
-fix login. A separate exact-build **file patch to `iris.dylib`** skips the
-wrapper's callback while preserving the existing original-function continuation.
-Keep the companion already installed; replace the original Iris file in the
-IPA with the generated patched Iris file, then re-sign the complete app.
+Keep the original `iris.dylib` unchanged. Replace only `IrisCompanion.dylib`
+with the newly built companion and re-sign the complete app as usual.
+The earlier file-patching recipe is retained for analysis only; it is not
+part of the build or installation procedure.
 
-The only changed instruction is at RVA/file offset `0x2a55c`:
-`4b ee ff 97` (`bl #0x25e88`) becomes `1f 20 03 d5` (`nop`). The wrapper's
-zero-initialized control flag then takes its existing restore/prologue path
-and branches through the existing runtime slot at RVA `0x58a310`. No network
-response, credential, success status or token is invented. The exact original
-wrapper bytes and build identity are in `config/login-pass-through.json`.
+The primary companion defaults `patchNativeLogin` to true. After target
+validation, it compares the complete original RX page at RVA `0x28000` and
+attempts to map an immutable, signed page embedded in the companion over
+that page in memory. Only instruction RVA `0x2a55c` differs:
+`4b ee ff 97` (`bl #0x25e88`) becomes `1f 20 03 d5` (`nop`).
+The existing register restore/prologue and continuation slot `0x58a310`
+remain intact. No file is opened for patching and no executable memory is
+made writable. Both original and modified pages are compiled into the
+companion before code signing. Their measured hashes and source identity
+are in `config/runtime-login-patch.json`; the instruction recipe remains in
+`config/login-pass-through.json`.
 
-Generate and verify from this companion directory, with the original binary
-one directory above it:
+The runtime verifies 16 KiB page size, alignment, RX permissions and original
+page contents. It suspends other threads during compare/remap and balances
+suspension counts on every return path. Stop restores the signed original
+page only if the current page still matches the companion's replacement.
+The state-only diagnostic build disables this patch to preserve isolation.
+Set `patchNativeLogin: false` in the configurable build to opt out.
+
+The report adds `native_login_patch` (installed, outcome, Mach error),
+`native_login_instruction_hex` and `native_login_patch_enabled`.
+`source_sha256` remains the configured source identity, not a hash of live
+memory. Successful installation should show `installed: true` and
+`native_login_instruction_hex: "1f2003d5"`; after successful Stop it should
+show `installed: false` and `"4beeff97"`. A remap denial is reported and no
+unsigned-code or writable-text fallback is attempted.
+
+This is an experimental use of signed-page remapping. Availability of
+`mach_vm_remap` does not establish that the target iOS kernel will permit
+this mapping, that Iris integrity checks accept it, or that login succeeds.
+The macOS fixture checks remapping and rollback; the ARM64 emulator checks
+the wrapper continuation with a synthetic pointer. Device verification is
+still required. Load the companion before attempting login; an already
+running callback or previously queued fatal dialog is not cancelled.
+
+From the companion directory on an Apple Silicon Mac with Xcode:
 
 ```sh
-python3 scripts/patch-login-pass-through.py --input ../iris.dylib --output build/login-pass-through/iris.dylib
-python3 -m venv build/patch-venv
-build/patch-venv/bin/python -m pip install --only-binary=:all: -r tests/requirements-login-patch.txt
-build/patch-venv/bin/python scripts/verify-login-pass-through.py --input ../iris.dylib --output build/login-pass-through/verification.json
+python3 scripts/prepare-runtime-login-patch.py --check
+bash scripts/build-ios.sh
+bash scripts/smoke-macos.sh
 ```
 
-The generated file SHA-256 is
-`fa2907e3df9a7ae5ad4bccfbaed4b29c6adf05b0d08f20adbc72be56b81cdcd9`
-before app re-signing. The script refuses an unknown source build or in-place
-modification. The original file is preserved. To roll back, restore that
-original and re-sign, or generate a byte-exact restored file:
+Output: `build/IrisCompanion.dylib`. The original Iris file is not needed
+on the build runner because the two verified page assets are included.
+To reproduce those assets from the exact original without changing it:
 
 ```sh
-python3 scripts/patch-login-pass-through.py --undo --input build/login-pass-through/iris.dylib --output build/login-pass-through/iris-restored.dylib
+python3 scripts/prepare-runtime-login-patch.py --input ../iris.dylib --check
 ```
 
-Local checks passed: the original callback-entry control plus 16 patched
-register/NZCV fixtures, byte-exact rollback, rejection of an altered input, and
-all 252 companion fingerprints preserved. The fixture uses a **synthetic**
-continuation pointer; the real runtime slot value and successful Snapchat login
-remain device-unverified. The changed file requires re-signing. GitHub verifies
-the measured wrapper fixture without redistributing the original Iris binary.
+API reference: [Apple mach_vm_remap](https://developer.apple.com/documentation/kernel/1402218-mach_vm_remap).
 
 - Original SHA-256: `af6f1745d4499da643b7726171852541e3ff75c951ad62f594bf880055026a76`
 - Original Mach-O UUID: `A941E5EF-4E18-3EB4-BDA9-C674E163432A`

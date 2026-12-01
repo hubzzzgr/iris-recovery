@@ -3,6 +3,7 @@
   "forceLocalState": true,
   "installRecoveredHooks": true,
   "observeFatalAlerts": true,
+  "patchNativeLogin": true,
   "blockIrisAuthRequests": true,
   "preferences": {
     "iris_disable_ads_enabled": true
